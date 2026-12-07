@@ -12,11 +12,13 @@
  * You should have received a copy of the GNU General Public License
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
-#include "color.h"
+#include "action_layer.h"
+#include "caps_word.h"
 #include "color.h"
 #include "keycodes.h"
 #include "quantum.h"
 #include <stdint.h>
+#include <string.h>
 #include QMK_KEYBOARD_H
 #include "transactions.h"
 
@@ -102,6 +104,7 @@ static bool is_gaming(void) { return IS_LAYER_ON(_GAMING); }
 typedef struct {
   bool caps;
   bool os_down;
+  uint8_t held[MAX_HELD];     // held keycodes
   uint8_t locked[MAX_LOCKED]; // keycodes held by Key Lock, 0 = unused
 } led_state_t;
 static led_state_t led_state, led_state_sent;
@@ -109,16 +112,33 @@ static led_state_t led_state, led_state_sent;
 typedef struct {
   uint8_t kc, row, col;
 } held_t;
-static held_t held[MAX_HELD];
+held_t held[MAX_HELD];
 
 static void track_held(uint16_t kc, keyrecord_t *record) {
-  if (kc < KC_A || kc > 0xFF)
-    return; // Key Lock only handles basic keycodes
+  if (kc > 0xFF)
+    return;
+
+  if (record->event.pressed) {
+    for (uint8_t i = 0; i < MAX_HELD; i++) {
+      if (!led_state.held[i]) {
+        led_state.held[i] = kc;
+        break;
+      }
+    }
+  } else {
+    for (uint8_t i = 0; i < MAX_HELD; i++)
+      if (led_state.held[i] == kc)
+        led_state.held[i] = 0;
+  }
+
+  if (kc < KC_A) // only for Key Lock
+    return;
+
   if (record->event.pressed) {
     for (uint8_t i = 0; i < MAX_HELD; i++) {
       if (!held[i].kc) {
         held[i] = (held_t){kc, record->event.key.row, record->event.key.col};
-        return;
+        break;
       }
     }
   } else {
@@ -155,12 +175,19 @@ void housekeeping_task_user(void) {
     return;
 
   led_state_t s = {.caps = is_caps_word_on()};
+  memcpy(s.held, led_state.held, sizeof(s.held));
 
   const uint8_t dl = get_highest_layer(default_layer_state);
   for (uint8_t row = 0; row < MATRIX_ROWS; row++)
     for (uint8_t col = 0; col < MATRIX_COLS; col++)
       if (matrix_is_on(row, col) && keymap_key_to_keycode(dl, (keypos_t){.row = row, .col = col}) == OSL(_ONESHOTS))
         s.os_down = true;
+
+  if (s.os_down && !led_state.os_down && !layer_state_is(_ONESHOTS))
+    set_oneshot_layer(_ONESHOTS, ONESHOT_START);
+  else if (!s.os_down && led_state.os_down) {
+    clear_oneshot_layer_state(ONESHOT_PRESSED);
+  }
 
   uint8_t n = 0;
   for (uint8_t i = 0; i < MAX_HELD; i++)
@@ -219,6 +246,15 @@ static bool is_locked(uint16_t kc) {
   return false;
 }
 
+static bool is_held(uint16_t kc) {
+  if (kc == 0)
+    return false;
+  for (uint8_t i = 0; i < MAX_HELD; i++)
+    if (led_state.held[i] == kc)
+      return true;
+  return false;
+}
+
 static void paint_base(uint8_t led_min, uint8_t led_max, bool gaming) {
   for (uint8_t i = led_min; i < led_max; i++) {
     if (gaming) {
@@ -242,8 +278,8 @@ static void paint_keys(uint8_t led_min, uint8_t led_max, bool gaming) {
       if (!rgb_matrix_map_row_column_to_led(row, col, &led) || led < led_min || led >= led_max)
         continue;
 
-      const uint8_t dl = get_highest_layer(default_layer_state);
-      const uint16_t kc = keymap_key_to_keycode(dl, (keypos_t){.row = row, .col = col});
+      const keypos_t pos = {.row = row, .col = col};
+      const uint16_t kc = keymap_key_to_keycode(layer_switch_get_layer(pos), pos);
 
       if (is_locked(kc)) {
         if (gaming)
@@ -257,6 +293,8 @@ static void paint_keys(uint8_t led_min, uint8_t led_max, bool gaming) {
           set_rgb(led, DEFAULT_ACCENT);
       } else if (gaming && (kc == KC_W || kc == KC_A || kc == KC_S || kc == KC_D)) {
         set_rgb(led, GAMING_WASD);
+      } else if (gaming && is_held(kc)) {
+        set_rgb(led, GAMING_ACCENT);
       }
     }
   }
